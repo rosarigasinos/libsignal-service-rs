@@ -197,12 +197,26 @@ where
     /// Encrypts and uploads an attachment
     ///
     /// Contents are accepted as an owned, plain text Vec, because encryption happens in-place.
-    #[tracing::instrument(skip(self, contents, csprng), fields(size = contents.len()))]
     pub async fn upload_attachment<R: Rng + CryptoRng>(
+        &mut self,
+        spec: AttachmentSpec,
+        contents: Vec<u8>,
+        csprng: &mut R,
+    ) -> Result<AttachmentPointer, AttachmentUploadError> {
+        self.upload_attachment_with_progress(spec, contents, csprng, None)
+            .await
+    }
+
+    /// [`Self::upload_attachment`], calling `progress` with the encrypted bytes handed
+    /// to the HTTP client so far and the bytes to send in all. That total is the padded,
+    /// encrypted size, a little more than `contents.len()`.
+    #[tracing::instrument(skip(self, contents, csprng, progress), fields(size = contents.len()))]
+    pub async fn upload_attachment_with_progress<R: Rng + CryptoRng>(
         &mut self,
         spec: AttachmentSpec,
         mut contents: Vec<u8>,
         csprng: &mut R,
+        progress: Option<crate::push_service::UploadProgress>,
     ) -> Result<AttachmentPointer, AttachmentUploadError> {
         let len = contents.len();
         // Encrypt
@@ -260,6 +274,7 @@ where
                 contents.len() as u64,
                 attachment_upload_form.headers,
                 &mut std::io::Cursor::new(&contents),
+                progress,
             )
             .await?;
 

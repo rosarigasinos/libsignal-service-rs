@@ -20,6 +20,47 @@ use crate::{
 
 use super::{PushService, ServiceError};
 
+/// Called with the bytes of an attachment upload handed to the HTTP client so far, and
+/// the bytes it sends in all (encrypted and padded).
+pub type UploadProgress = std::sync::Arc<dyn Fn(u64, u64) + Send + Sync>;
+
+/// The size of each piece an upload body is sent in, when its progress is watched.
+const UPLOAD_CHUNK: usize = 64 * 1024;
+
+/// `buf` as a request body. With `progress`, it is streamed in [`UPLOAD_CHUNK`] pieces,
+/// and `progress` hears the running count, and the whole length, as each one is handed on.
+fn upload_body(
+    buf: Vec<u8>,
+    progress: Option<UploadProgress>,
+) -> reqwest::Body {
+    match progress {
+        None => buf.into(),
+        Some(progress) => {
+            reqwest::Body::wrap_stream(progress_stream(buf, progress))
+        },
+    }
+}
+
+/// `buf` in [`UPLOAD_CHUNK`] pieces, telling `progress` the running total as each
+/// piece is taken.
+fn progress_stream(
+    buf: Vec<u8>,
+    progress: UploadProgress,
+) -> impl futures::Stream<Item = Result<bytes::Bytes, std::io::Error>> {
+    let buf = bytes::Bytes::from(buf);
+    let total = buf.len() as u64;
+    let chunks: Vec<bytes::Bytes> = (0..buf.len())
+        .step_by(UPLOAD_CHUNK)
+        .map(|start| buf.slice(start..buf.len().min(start + UPLOAD_CHUNK)))
+        .collect();
+    let mut sent = 0u64;
+    futures::stream::iter(chunks.into_iter().map(move |chunk| {
+        sent += chunk.len() as u64;
+        progress(sent, total);
+        Ok(chunk)
+    }))
+}
+
 #[derive(Debug, serde::Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct AttachmentV2UploadAttributes {
@@ -293,7 +334,7 @@ impl PushService {
     /// Upload attachment
     ///
     /// Returns attachment ID and the attachment digest
-    #[tracing::instrument(skip(self, headers, content))]
+    #[tracing::instrument(skip(self, headers, content, progress))]
     pub(crate) async fn upload_attachment_v4(
         &mut self,
         cdn_id: u32,
@@ -301,16 +342,23 @@ impl PushService {
         content_length: u64,
         headers: HashMap<String, String>,
         content: impl std::io::Read + std::io::Seek + Send,
+        progress: Option<UploadProgress>,
     ) -> Result<AttachmentDigest, ServiceError> {
         if cdn_id == 2 {
-            self.upload_to_cdn2(resumable_url, content_length, content)
-                .await
+            self.upload_to_cdn2(
+                resumable_url,
+                content_length,
+                content,
+                progress,
+            )
+            .await
         } else {
             self.upload_to_cdn3(
                 resumable_url,
                 &headers,
                 content_length,
                 content,
+                progress,
             )
             .await
         }
@@ -363,12 +411,13 @@ impl PushService {
         Ok(())
     }
 
-    #[tracing::instrument(skip(self, content))]
+    #[tracing::instrument(skip(self, content, progress))]
     async fn upload_to_cdn2(
         &mut self,
         resumable_url: &Url,
         content_length: u64,
         mut content: impl std::io::Read + std::io::Seek + Send,
+        progress: Option<UploadProgress>,
     ) -> Result<AttachmentDigest, ServiceError> {
         let resume_info = self
             .get_attachment_resume_info_cdn2(resumable_url, content_length)
@@ -392,7 +441,13 @@ impl PushService {
             request = request.header(CONTENT_RANGE, content_range);
         }
 
-        request.body(buf).send().await?.error_for_status()?;
+        // A streamed body has no length of its own.
+        request
+            .header(CONTENT_LENGTH, buf.len())
+            .body(upload_body(buf, progress))
+            .send()
+            .await?
+            .error_for_status()?;
 
         Ok(AttachmentDigest {
             digest: digester.finalize(),
@@ -401,13 +456,14 @@ impl PushService {
         })
     }
 
-    #[tracing::instrument(skip(self, content))]
+    #[tracing::instrument(skip(self, content, progress))]
     async fn upload_to_cdn3(
         &mut self,
         resumable_url: &Url,
         headers: &HashMap<String, String>,
         content_length: u64,
         mut content: impl std::io::Read + std::io::Seek + Send,
+        progress: Option<UploadProgress>,
     ) -> Result<AttachmentDigest, ServiceError> {
         let resume_info = self
             .get_attachment_resume_info_cdn3(resumable_url, headers)
@@ -451,7 +507,8 @@ impl PushService {
             .header("Upload-Offset", resume_info.content_start)
             .header("Upload-Length", buf.len())
             .header(CONTENT_TYPE, "application/offset+octet-stream")
-            .body(buf)
+            .header(CONTENT_LENGTH, buf.len())
+            .body(upload_body(buf, progress))
             .send()
             .await?
             .error_for_status()?;
@@ -463,5 +520,51 @@ impl PushService {
             incremental_digest: None,
             incremental_mac_chunk_size: 0,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use futures::StreamExt;
+
+    use super::{progress_stream, UploadProgress, UPLOAD_CHUNK};
+
+    #[tokio::test]
+    async fn progress_stream_keeps_the_bytes_and_counts_up_to_the_total() {
+        let buf: Vec<u8> =
+            (0..UPLOAD_CHUNK * 2 + 10).map(|i| i as u8).collect();
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let progress: UploadProgress = {
+            let heard = heard.clone();
+            let total = (UPLOAD_CHUNK * 2 + 10) as u64;
+            Arc::new(move |sent, all| {
+                assert_eq!(all, total);
+                heard.lock().unwrap().push(sent)
+            })
+        };
+
+        let pieces: Vec<_> = progress_stream(buf.clone(), progress)
+            .map(|piece| piece.unwrap())
+            .collect()
+            .await;
+
+        assert_eq!(pieces.concat(), buf);
+        assert_eq!(
+            *heard.lock().unwrap(),
+            vec![
+                UPLOAD_CHUNK as u64,
+                2 * UPLOAD_CHUNK as u64,
+                buf.len() as u64
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn progress_stream_of_nothing_is_empty() {
+        let progress: UploadProgress =
+            Arc::new(|_, _| panic!("nothing to hear"));
+        assert_eq!(progress_stream(Vec::new(), progress).count().await, 0);
     }
 }
