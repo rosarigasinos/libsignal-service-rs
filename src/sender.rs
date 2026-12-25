@@ -482,6 +482,23 @@ where
         timestamp: u64,
         online: bool,
     ) -> Vec<SendMessageResult> {
+        self.send_message_to_group_with_sync(
+            recipients, message, timestamp, online, true,
+        )
+        .await
+    }
+
+    /// As [Self::send_message_to_group], but sends our other devices the sent
+    /// transcript only when `sync` is set. A retry to the members a send
+    /// missed leaves it out: those devices have it already.
+    pub async fn send_message_to_group_with_sync(
+        &mut self,
+        recipients: impl AsRef<[(ServiceId, Option<UnidentifiedAccess>, bool)]>,
+        message: impl Into<ContentBody>,
+        timestamp: u64,
+        online: bool,
+        sync: bool,
+    ) -> Vec<SendMessageResult> {
         let content_body: ContentBody = message.into();
         let mut results = vec![];
 
@@ -512,7 +529,7 @@ where
         }
 
         // we only need to send a synchronization message once
-        if needs_sync_in_results || self.is_multi_device().await {
+        if sync && (needs_sync_in_results || self.is_multi_device().await) {
             if let Some(sync_message) = self
                 .create_multi_device_sent_transcript_content(
                     None,
