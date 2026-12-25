@@ -265,6 +265,31 @@ impl<C: CredentialsCache> GroupsManager<C> {
         self.identified_push_service.get_group(authorization).await
     }
 
+    /// The token that proves our membership of a group to Signal's calling server, so
+    /// it can be asked whether the group has a call running. It is opaque: pass it on
+    /// as it is.
+    pub async fn group_call_token<R: Rng + CryptoRng>(
+        &mut self,
+        csprng: &mut R,
+        master_key_bytes: &[u8],
+    ) -> Result<String, ServiceError> {
+        let group_master_key = GroupMasterKey::new(
+            master_key_bytes
+                .try_into()
+                .map_err(|_| ServiceError::GroupsV2Error)?,
+        );
+        let group_secret_params =
+            GroupSecretParams::derive_from_master_key(group_master_key);
+        let authorization = self
+            .get_authorization_for_today(csprng, group_secret_params)
+            .await?;
+        let credential = self
+            .identified_push_service
+            .get_group_external_credential(authorization)
+            .await?;
+        Ok(credential.token)
+    }
+
     pub async fn create_group<R: Rng + CryptoRng>(
         &mut self,
         csprng: &mut R,

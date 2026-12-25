@@ -264,6 +264,25 @@ impl PushService {
         .await
     }
 
+    /// The group's membership token for Signal's calling server (`GET /v1/groups/token`),
+    /// as Signal's apps ask for it before peeking at a group call.
+    pub(crate) async fn get_group_external_credential(
+        &mut self,
+        credentials: HttpAuth,
+    ) -> Result<crate::proto::ExternalGroupCredential, ServiceError> {
+        self.request(
+            Method::GET,
+            Endpoint::storage("/v1/groups/token"),
+            HttpAuthOverride::Identified(credentials),
+        )?
+        .send()
+        .await?
+        .service_error_for_status()
+        .await?
+        .protobuf()
+        .await
+    }
+
     pub(crate) async fn get_group_join_info(
         &mut self,
         credentials: HttpAuth,
